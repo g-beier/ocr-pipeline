@@ -37,8 +37,8 @@ def load_model():
     device = _get_device()
     logger.info("Carregando Donut em %s...", device)
 
-    _processor = DonutProcessor.from_pretrained(MODEL_ID)
-    _model = VisionEncoderDecoderModel.from_pretrained(MODEL_ID)
+    _processor = DonutProcessor.from_pretrained(MODEL_ID, local_files_only=True)
+    _model = VisionEncoderDecoderModel.from_pretrained(MODEL_ID, local_files_only=True)
     _model.to(device)
     _model.eval()
 
@@ -93,10 +93,14 @@ def extract_structure(image_path: Path) -> dict:
     return result
 
 
+FILTERED_BLOCK_TYPES = {"question"}
+
 def _normalize_blocks(parsed: dict) -> list[dict]:
     blocks = []
     if isinstance(parsed, dict):
         for key, value in parsed.items():
+            if key in FILTERED_BLOCK_TYPES:
+                continue
             if isinstance(value, list):
                 for item in value:
                     blocks.append({"type": key, "text": str(item)})
