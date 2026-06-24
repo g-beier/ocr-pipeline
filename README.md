@@ -37,7 +37,7 @@ ollama pull qwen3:8b
 ## Uso
 
 ```bash
-python scripts/pipeline.py -i input/manual_escoteiro -o output/ [-m qwen3:8b]
+python scripts/pipeline.py -i input/manual_escoteiro -o output/ [-m qwen3:8b] [--clean]
 ```
 
 ### Estrutura de entrada
@@ -99,4 +99,5 @@ Durante a execução, um dashboard no terminal mostra em tempo real:
 - Modelo Donut carregado do cache local (sem requisições HTTP)
 - Confidence scoring em cada estágio
 - Determinístico (`temperature=0`, `do_sample=False`, `think=false`)
-- Arquivos temporários em `.tmp/`, removidos ao final
+- Retomável — capítulos já processados (`.md` existente) são pulados; extração cacheada em `.tmp/` permite retomar após interrupção
+- `--clean` reprocessa do zero e limpa `.tmp/` de cada capítulo ao terminar

@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import os
 import shutil
 import sys
 import threading
@@ -50,11 +49,27 @@ class Dashboard:
         self.start_time = time.monotonic()
         self._active = True
 
-        cols = os.get_terminal_size(fallback=(80, 24)).columns
-        self.width = min(cols, 100)
+        size = shutil.get_terminal_size(fallback=(80, 24))
+        self.width = min(size.columns, 100)
+        self._rows = size.lines
 
-        sys.stdout.write("\n" * self.STATUS_LINES)
+        # Set scroll region: top of terminal to (last row - status lines)
+        scroll_end = self._rows - self.STATUS_LINES
+        sys.stdout.write(f"\033[1;{scroll_end}r")
+        # Position cursor at bottom of scroll region
+        sys.stdout.write(f"\033[{scroll_end};1H")
         sys.stdout.flush()
+        self._render()
+
+        self._ticker = threading.Thread(target=self._tick, daemon=True)
+        self._ticker.start()
+
+    def _tick(self):
+        while self._active:
+            time.sleep(1)
+            with self.lock:
+                if self._active:
+                    self._render()
 
     def _elapsed(self) -> str:
         s = int(time.monotonic() - self.start_time)
@@ -76,10 +91,11 @@ class Dashboard:
             f"{DIM}{bar}  {progress} capítulos  {elapsed}{RESET}",
         ]
 
-        # Move up, clear, write, stay at bottom
-        sys.stdout.write(f"\033[{self.STATUS_LINES}A")
-        for line in lines:
-            sys.stdout.write(f"{CLEAR_LINE}{line}\n")
+        status_start = self._rows - self.STATUS_LINES + 1
+        sys.stdout.write(SAVE_CUR)
+        for i, line in enumerate(lines):
+            sys.stdout.write(f"\033[{status_start + i};1H{CLEAR_LINE}{line}")
+        sys.stdout.write(REST_CUR)
         sys.stdout.flush()
 
     def refresh(self):
@@ -107,20 +123,21 @@ class Dashboard:
 
     def log(self, msg: str):
         with self.lock:
-            sys.stdout.write(f"\033[{self.STATUS_LINES}A")
+            # Print in scroll region — scrolls naturally without touching status
             sys.stdout.write(f"{CLEAR_LINE}{msg}\n")
-            # Re-push status lines down
-            sys.stdout.write(f"\033[{self.STATUS_LINES - 1}B")
             if self._active:
                 self._render()
 
     def close(self):
         with self.lock:
             self._active = False
-            sys.stdout.write(f"\033[{self.STATUS_LINES}A")
-            for _ in range(self.STATUS_LINES):
-                sys.stdout.write(f"{CLEAR_LINE}\n")
-            sys.stdout.write(f"\033[{self.STATUS_LINES}A")
+            # Clear status area
+            status_start = self._rows - self.STATUS_LINES + 1
+            for i in range(self.STATUS_LINES):
+                sys.stdout.write(f"\033[{status_start + i};1H{CLEAR_LINE}")
+            # Reset scroll region to full terminal
+            sys.stdout.write("\033[r")
+            sys.stdout.write(f"\033[{self._rows};1H")
             sys.stdout.flush()
 
 
@@ -162,6 +179,18 @@ def _find_chapter_dirs(root: Path) -> list[Path]:
 def extract_page(image_path: Path, tmp_dir: Path, dash: Dashboard) -> dict | None:
     stem = image_path.stem
 
+    # Skip if already extracted
+    ocr_cache = tmp_dir / f"{stem}_ocr.json"
+    if ocr_cache.exists():
+        ocr_result = json.loads(ocr_cache.read_text(encoding="utf-8"))
+        donut_file = tmp_dir / f"{stem}_donut.json"
+        donut_result = json.loads(donut_file.read_text(encoding="utf-8")) if donut_file.exists() else None
+        has_donut = donut_result is not None and donut_result.get("blocks")
+        has_ocr = ocr_result.get("text", "").strip()
+        if not has_donut and not has_ocr:
+            return None
+        return {"image": str(image_path), "donut": donut_result, "ocr": ocr_result}
+
     donut_result = None
     try:
         donut_result = extract_structure(image_path)
@@ -173,8 +202,9 @@ def extract_page(image_path: Path, tmp_dir: Path, dash: Dashboard) -> dict | Non
         dash.log(f"  {YELLOW}⚠ Donut falhou: {image_path.name}: {e}{RESET}")
 
     ocr_result = vision_extract(image_path)
-    ocr_file = tmp_dir / f"{stem}_ocr.txt"
-    ocr_file.write_text(ocr_result["text"], encoding="utf-8")
+    ocr_cache.write_text(
+        json.dumps(ocr_result, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
     has_donut = donut_result is not None and donut_result.get("blocks")
     has_ocr = ocr_result.get("text", "").strip()
@@ -212,7 +242,7 @@ def extract_chapter(chapter_dir: Path, tmp_dir: Path, dash: Dashboard) -> tuple[
     return chapter_name, pages, errors
 
 
-def refine_chapter(chapter_name: str, pages: list[dict], output_dir: Path, model: str, dash: Dashboard) -> dict:
+def refine_chapter(chapter_name: str, pages: list[dict], output_dir: Path, tmp_dir: Path, model: str, dash: Dashboard, clean: bool = False) -> dict:
     if not pages:
         dash.log(f"  {YELLOW}⚠ {chapter_name}: sem conteúdo, pulando{RESET}")
         return {"chapter": chapter_name, "skipped": True}
@@ -231,6 +261,10 @@ def refine_chapter(chapter_name: str, pages: list[dict], output_dir: Path, model
     dash.set_refine(f"{GREEN}✓ {chapter_name}{RESET}")
     dash.chapter_complete()
 
+    if clean:
+        chapter_tmp = tmp_dir / chapter_name
+        shutil.rmtree(chapter_tmp, ignore_errors=True)
+
     return {
         "chapter": chapter_name,
         "pages_extracted": len(pages),
@@ -239,7 +273,7 @@ def refine_chapter(chapter_name: str, pages: list[dict], output_dir: Path, model
     }
 
 
-def run_pipeline(input_dir: Path, output_dir: Path, model: str):
+def run_pipeline(input_dir: Path, output_dir: Path, model: str, clean: bool = False):
     chapters = _find_chapter_dirs(input_dir)
 
     if not chapters:
@@ -247,6 +281,12 @@ def run_pipeline(input_dir: Path, output_dir: Path, model: str):
 
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = output_dir / TMP_DIR_NAME
+
+    if clean:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        for md in output_dir.glob("*.md"):
+            md.unlink()
+
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     _check_ollama(model)
@@ -266,44 +306,68 @@ def run_pipeline(input_dir: Path, output_dir: Path, model: str):
     load_donut()
     print(f"{GREEN}✓ Donut carregado{RESET}\n")
 
-    sys.stdout.write(HIDE_CUR)
-    dash = Dashboard(len(chapters))
-
-    results = []
-    all_errors = []
-
-    try:
-        with ThreadPoolExecutor(max_workers=1) as extractor:
-            pending_extraction: Future | None = None
-
-            if chapters:
-                pending_extraction = extractor.submit(extract_chapter, chapters[0], tmp_dir, dash)
-
-            for ci in range(len(chapters)):
-                chapter = chapters[ci]
-
-                chapter_name, pages, errors = pending_extraction.result()
-                all_errors.extend(errors)
-
-                if ci + 1 < len(chapters):
-                    next_chapter = chapters[ci + 1]
-                    pending_extraction = extractor.submit(extract_chapter, next_chapter, tmp_dir, dash)
-                else:
-                    dash.set_extract(f"{DIM}concluído{RESET}")
-
-                result = refine_chapter(chapter_name, pages, output_dir, model, dash)
-                result["errors"] = errors
-                result["total_images"] = sum(
+    # Filter out already-completed chapters
+    pending_chapters = []
+    skipped_results = []
+    for chapter in chapters:
+        output_file = output_dir / f"{chapter.name}.md"
+        if output_file.exists():
+            print(f"  {GREEN}✓ {chapter.name}.md{RESET} {DIM}(já existe, pulando){RESET}")
+            skipped_results.append({
+                "chapter": chapter.name,
+                "resumed": True,
+                "output": str(output_file),
+                "errors": [],
+                "total_images": sum(
                     1 for p in chapter.iterdir()
                     if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
-                )
-                results.append(result)
+                ),
+            })
+        else:
+            pending_chapters.append(chapter)
 
-    finally:
-        dash.close()
-        sys.stdout.write(SHOW_CUR)
+    start_time = time.monotonic()
 
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    if not pending_chapters:
+        print(f"\n{GREEN}Todos capítulos já processados.{RESET}")
+        results = skipped_results
+    else:
+        sys.stdout.write(HIDE_CUR)
+        dash = Dashboard(len(pending_chapters))
+
+        results = list(skipped_results)
+        all_errors = []
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as extractor:
+                pending_extraction: Future | None = None
+
+                if pending_chapters:
+                    pending_extraction = extractor.submit(extract_chapter, pending_chapters[0], tmp_dir, dash)
+
+                for ci in range(len(pending_chapters)):
+                    chapter = pending_chapters[ci]
+
+                    chapter_name, pages, errors = pending_extraction.result()
+                    all_errors.extend(errors)
+
+                    if ci + 1 < len(pending_chapters):
+                        next_chapter = pending_chapters[ci + 1]
+                        pending_extraction = extractor.submit(extract_chapter, next_chapter, tmp_dir, dash)
+                    else:
+                        dash.set_extract(f"{DIM}concluído{RESET}")
+
+                    result = refine_chapter(chapter_name, pages, output_dir, tmp_dir, model, dash, clean)
+                    result["errors"] = errors
+                    result["total_images"] = sum(
+                        1 for p in chapter.iterdir()
+                        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+                    )
+                    results.append(result)
+
+        finally:
+            dash.close()
+            sys.stdout.write(SHOW_CUR)
 
     summary = {
         "input": str(input_dir),
@@ -315,13 +379,24 @@ def run_pipeline(input_dir: Path, output_dir: Path, model: str):
     summary_file = output_dir / "pipeline_summary.json"
     summary_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    ok = sum(1 for r in results if not r.get("skipped"))
+    ok = sum(1 for r in results if not r.get("skipped") and not r.get("resumed"))
+    resumed = sum(1 for r in results if r.get("resumed"))
     skipped = sum(1 for r in results if r.get("skipped"))
     total_errors = sum(len(r.get("errors", [])) for r in results)
 
-    elapsed = dash._elapsed()
+    s = int(time.monotonic() - start_time)
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    elapsed = f"{h}h{m:02d}m{s:02d}s" if h else f"{m:02d}m{s:02d}s"
+
     print(f"\n{BOLD}━━━ RESUMO ━━━{RESET}")
-    print(f"  Capítulos: {ok} OK  {skipped} pulados  {total_errors} erros")
+    parts = [f"{ok} OK"]
+    if resumed:
+        parts.append(f"{resumed} retomados")
+    if skipped:
+        parts.append(f"{skipped} pulados")
+    parts.append(f"{total_errors} erros")
+    print(f"  Capítulos: {'  '.join(parts)}")
     print(f"  Tempo: {elapsed}")
     print(f"  Saída: {output_dir}\n")
 
@@ -336,6 +411,8 @@ def main():
                         help="Diretório raiz (com subpastas por capítulo)")
     parser.add_argument("-o", "--output", required=True, help="Diretório base de saída")
     parser.add_argument("-m", "--model", default="qwen3:8b", help="Modelo Ollama")
+    parser.add_argument("--clean", action="store_true",
+                        help="Reprocessar do zero e limpar tmp de cada capítulo ao terminar")
     args = parser.parse_args()
 
     input_dir = Path(args.input).resolve()
@@ -343,7 +420,7 @@ def main():
         raise NotADirectoryError(f"Não é um diretório: {input_dir}")
 
     output_dir = Path(args.output).resolve() / input_dir.name
-    run_pipeline(input_dir, output_dir, args.model)
+    run_pipeline(input_dir, output_dir, args.model, clean=args.clean)
 
 
 if __name__ == "__main__":
