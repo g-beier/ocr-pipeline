@@ -8,12 +8,16 @@ import shutil
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, Future
 from pathlib import Path
 
 from ocr_donut import extract_structure, load_model as load_donut
 from ocr_vision import extract_text as vision_extract
 from review_ollama import refine_batch, finalize_chapter
+
+OLLAMA_URL = "http://localhost:11434"
 
 SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
 TMP_DIR_NAME = ".tmp"
@@ -118,6 +122,25 @@ class Dashboard:
                 sys.stdout.write(f"{CLEAR_LINE}\n")
             sys.stdout.write(f"\033[{self.STATUS_LINES}A")
             sys.stdout.flush()
+
+
+def _check_ollama(model: str):
+    try:
+        req = urllib.request.Request(f"{OLLAMA_URL}/api/tags")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read())
+    except (urllib.error.URLError, OSError):
+        raise SystemExit(f"{RED}✗ Ollama não está rodando em {OLLAMA_URL}{RESET}")
+
+    available = [m["name"] for m in data.get("models", [])]
+    normalized = model if ":" in model else f"{model}:latest"
+    if normalized not in available:
+        names = ", ".join(available) or "(nenhum)"
+        raise SystemExit(
+            f"{RED}✗ Modelo '{model}' não encontrado no Ollama.{RESET}\n"
+            f"  Disponíveis: {names}\n"
+            f"  Baixe com: ollama pull {model}"
+        )
 
 
 def _find_chapter_dirs(root: Path) -> list[Path]:
@@ -225,6 +248,8 @@ def run_pipeline(input_dir: Path, output_dir: Path, model: str):
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = output_dir / TMP_DIR_NAME
     tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    _check_ollama(model)
 
     print(f"\n{BOLD}Pipeline: Donut + Vision OCR + Ollama → Markdown{RESET}")
     print(f"{DIM}Input:  {input_dir}{RESET}")
