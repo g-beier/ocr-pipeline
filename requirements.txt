@@ -1,0 +1,5 @@
+torch
+transformers
+Pillow
+pyobjc-framework-Vision
+pyobjc-framework-Cocoa
